@@ -288,10 +288,47 @@ static gboolean poll_clipboard(gpointer user_data)
 	return G_SOURCE_CONTINUE;
 }
 
+static gboolean wl_copy_bytes(const unsigned char *data, size_t len, const char *mime)
+{
+	GError *err = NULL;
+	GSubprocess *proc;
+	GBytes *bytes;
+	gboolean ok = FALSE;
+	GSubprocessLauncher *launcher;
+	char *argv_text[] = { "wl-copy", NULL };
+	char *argv_mime[] = { "wl-copy", "--type", (char *)mime, NULL };
+	static const unsigned char empty = 0;
+
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	if (mime && *mime)
+		proc = g_subprocess_launcher_spawnv(launcher, (const gchar * const *)argv_mime, &err);
+	else
+		proc = g_subprocess_launcher_spawnv(launcher, (const gchar * const *)argv_text, &err);
+	g_object_unref(launcher);
+	if (!proc) {
+		g_clear_error(&err);
+		return FALSE;
+	}
+	bytes = g_bytes_new(data ? data : &empty, data ? len : 0);
+	ok = g_subprocess_communicate(proc, bytes, NULL, NULL, NULL, &err);
+	g_bytes_unref(bytes);
+	if (!ok) {
+		g_clear_error(&err);
+		g_object_unref(proc);
+		return FALSE;
+	}
+	ok = g_subprocess_get_successful(proc);
+	g_object_unref(proc);
+	return ok;
+}
+
 static void copy_text(App *app, const char *text)
 {
-	GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
-	gdk_clipboard_set_text(cb, text ? text : "");
+	const char *t = text ? text : "";
+	if (!wl_copy_bytes((const unsigned char *)t, strlen(t), "text/plain;charset=utf-8")) {
+		set_status(app, "Failed to copy (wl-copy unavailable?)");
+		return;
+	}
 	set_status(app, "Copied to clipboard");
 }
 
@@ -366,22 +403,17 @@ static void copy_image_item(App *app, ClipItem *it)
 	unsigned char *data = NULL;
 	size_t size = 0;
 	char mime[128] = "image/png";
-	GdkTexture *texture;
-	GdkClipboard *cb;
 
 	if (!fetch_image_bytes(it->id, &data, &size, mime, sizeof(mime))) {
 		set_status(app, "Failed to load image");
 		return;
 	}
-	texture = texture_from_image_bytes(data, size);
-	g_free(data);
-	if (!texture) {
-		set_status(app, "Unsupported image format");
+	if (!wl_copy_bytes(data, size, mime[0] ? mime : "image/png")) {
+		g_free(data);
+		set_status(app, "Failed to copy image (wl-copy unavailable?)");
 		return;
 	}
-	cb = gdk_display_get_clipboard(gdk_display_get_default());
-	gdk_clipboard_set_texture(cb, texture);
-	g_object_unref(texture);
+	g_free(data);
 	set_status(app, "Image copied to clipboard");
 }
 
@@ -706,6 +738,17 @@ static void rebuild_list(App *app)
 	}
 }
 
+static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer user_data)
+{
+	App *app = user_data;
+	(void)controller; (void)keycode; (void)state;
+	if (keyval == GDK_KEY_Escape) {
+		gtk_window_close(app->window);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 static void activate(GtkApplication *gapp, gpointer user_data)
 {
 	App *app = user_data;
@@ -715,6 +758,7 @@ static void activate(GtkApplication *gapp, gpointer user_data)
 	GtkWidget *subtitle_box;
 	GtkWidget *scroller;
 	GtkWidget *footer;
+	GtkEventController *key_controller;
 
 	app->window = GTK_WINDOW(gtk_application_window_new(gapp));
 	gtk_window_set_title(app->window, "Clippy");
@@ -767,6 +811,11 @@ static void activate(GtkApplication *gapp, gpointer user_data)
 	gtk_box_append(GTK_BOX(root), scroller);
 	gtk_box_append(GTK_BOX(root), footer);
 	gtk_window_set_child(app->window, root);
+
+	key_controller = gtk_event_controller_key_new();
+	g_signal_connect(key_controller, "key-pressed", G_CALLBACK(on_key_pressed), app);
+	gtk_widget_add_controller(GTK_WIDGET(app->window), key_controller);
+
 	gtk_window_present(app->window);
 	refresh_items(app);
 	/* seed signature so first poll doesn't redraw */
