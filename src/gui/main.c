@@ -371,33 +371,6 @@ static gboolean fetch_image_bytes(int id, unsigned char **out, size_t *out_size,
 	return TRUE;
 }
 
-static GdkTexture *texture_from_image_bytes(const unsigned char *data, size_t size)
-{
-	GError *err = NULL;
-	char *tmp_path = NULL;
-	int fd;
-	GdkTexture *texture = NULL;
-
-	if (!data || size == 0) return NULL;
-	fd = g_file_open_tmp("clippy-img-XXXXXX", &tmp_path, &err);
-	if (fd < 0) {
-		g_clear_error(&err);
-		return NULL;
-	}
-	if (write(fd, data, size) < 0) {
-		close(fd);
-		unlink(tmp_path);
-		g_free(tmp_path);
-		return NULL;
-	}
-	close(fd);
-	texture = gdk_texture_new_from_filename(tmp_path, &err);
-	if (!texture) g_clear_error(&err);
-	unlink(tmp_path);
-	g_free(tmp_path);
-	return texture;
-}
-
 static void copy_image_item(App *app, ClipItem *it)
 {
 	unsigned char *data = NULL;
@@ -613,26 +586,70 @@ static GtkWidget *make_image_thumb(App *app, ClipItem *it)
 	char mime[128] = "image/png";
 	GdkTexture *texture = NULL;
 	GtkWidget *picture;
+	GtkWidget *frame;
 
 	if (app->thumb_cache)
 		texture = g_hash_table_lookup(app->thumb_cache, GINT_TO_POINTER(it->id));
 	if (texture) {
 		g_object_ref(texture);
 	} else {
+		char *tmp_path = NULL;
+		int fd;
+		GError *err = NULL;
+
 		if (!fetch_image_bytes(it->id, &data, &size, mime, sizeof(mime)))
 			return NULL;
-		texture = texture_from_image_bytes(data, size);
+		fd = g_file_open_tmp("clippy-img-XXXXXX", &tmp_path, &err);
+		if (fd < 0) {
+			g_clear_error(&err);
+			g_free(data);
+			return NULL;
+		}
+		if (write(fd, data, size) >= 0) {
+			GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(tmp_path, 96, 72, TRUE, NULL);
+			if (!pb) pb = gdk_pixbuf_new_from_file_at_scale(tmp_path, 96, 72, FALSE, NULL);
+			if (pb) {
+				GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
+				GdkPixbuf *src = rgba ? rgba : pb;
+				int w = gdk_pixbuf_get_width(src);
+				int h = gdk_pixbuf_get_height(src);
+				int stride = gdk_pixbuf_get_rowstride(src);
+				gsize len = (gsize)h * (gsize)stride;
+				GBytes *bytes = g_bytes_new(gdk_pixbuf_get_pixels(src), len);
+				texture = gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, bytes, (gsize)stride);
+				g_bytes_unref(bytes);
+				if (rgba) g_object_unref(rgba);
+				g_object_unref(pb);
+			}
+		}
+		close(fd);
+		unlink(tmp_path);
+		g_free(tmp_path);
 		g_free(data);
 		if (!texture) return NULL;
 		if (app->thumb_cache)
 			g_hash_table_insert(app->thumb_cache, GINT_TO_POINTER(it->id), g_object_ref(texture));
 	}
+
 	picture = gtk_picture_new_for_paintable(GDK_PAINTABLE(texture));
 	g_object_unref(texture);
-	gtk_widget_set_size_request(picture, 48, 36);
+	gtk_picture_set_can_shrink(GTK_PICTURE(picture), TRUE);
 	gtk_picture_set_content_fit(GTK_PICTURE(picture), GTK_CONTENT_FIT_COVER);
+	gtk_widget_set_size_request(picture, 48, 36);
+	gtk_widget_set_hexpand(picture, FALSE);
+	gtk_widget_set_vexpand(picture, FALSE);
+	gtk_widget_set_halign(picture, GTK_ALIGN_START);
 	gtk_widget_set_valign(picture, GTK_ALIGN_CENTER);
-	return picture;
+
+	frame = gtk_frame_new(NULL);
+	gtk_widget_set_size_request(frame, 48, 36);
+	gtk_widget_set_hexpand(frame, FALSE);
+	gtk_widget_set_vexpand(frame, FALSE);
+	gtk_widget_set_halign(frame, GTK_ALIGN_START);
+	gtk_widget_set_valign(frame, GTK_ALIGN_CENTER);
+	gtk_widget_set_overflow(frame, GTK_OVERFLOW_HIDDEN);
+	gtk_frame_set_child(GTK_FRAME(frame), picture);
+	return frame;
 }
 
 static void rebuild_list(App *app)
